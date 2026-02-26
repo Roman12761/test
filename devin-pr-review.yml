@@ -1,0 +1,375 @@
+# Devin Automatic PR Review Pipeline
+# Triggers on pull requests to main, sends the diff to Devin for code review,
+# and posts the review as a PR comment thread.
+#
+# Required pipeline variables (set in Azure DevOps > Pipelines > Edit > Variables):
+#   DEVIN_API_KEY (secret): Your Devin API key
+#       - Personal key (apk_user_*) from Settings > API Keys, OR
+#       - Service user key (cog_*) from Settings > Service users
+#   DEVIN_ORG_ID (optional, required for cog_* keys): Your Devin org ID
+#       Found in Settings > Organization details
+
+trigger: none
+
+pr:
+  branches:
+    include:
+      - main
+
+pool:
+  vmImage: ubuntu-latest
+
+steps:
+  - checkout: self
+    fetchDepth: 0
+
+  - task: PythonScript@0
+    displayName: 'Devin PR Review'
+    env:
+      DEVIN_API_KEY: $(DEVIN_API_KEY)
+      DEVIN_ORG_ID: $(DEVIN_ORG_ID)
+      SYSTEM_ACCESSTOKEN: $(System.AccessToken)
+      ADO_ORG_URL: $(System.CollectionUri)
+      ADO_PROJECT: $(System.TeamProject)
+      PR_ID: $(System.PullRequest.PullRequestId)
+      REPO_NAME: $(Build.Repository.Name)
+      SOURCE_BRANCH: $(System.PullRequest.SourceBranch)
+      TARGET_BRANCH: $(System.PullRequest.TargetBranch)
+      BUILD_SOURCE_DIR: $(Build.SourcesDirectory)
+    inputs:
+      scriptSource: 'inline'
+      script: |
+        import json
+        import os
+        import subprocess
+        import sys
+        import time
+        import urllib.request
+        import urllib.error
+
+        # ---------------------------------------------------------------------------
+        # Configuration
+        # ---------------------------------------------------------------------------
+        DEVIN_API_KEY = os.environ.get("DEVIN_API_KEY", "")
+        DEVIN_ORG_ID = os.environ.get("DEVIN_ORG_ID", "")
+        SYSTEM_TOKEN = os.environ.get("SYSTEM_ACCESSTOKEN", "")
+        ADO_ORG_URL = os.environ["ADO_ORG_URL"].rstrip("/")
+        ADO_PROJECT = os.environ["ADO_PROJECT"]
+        PR_ID = os.environ["PR_ID"]
+        REPO_NAME = os.environ["REPO_NAME"]
+        SOURCE_BRANCH = os.environ.get("SOURCE_BRANCH", "").replace("refs/heads/", "")
+        TARGET_BRANCH = os.environ.get("TARGET_BRANCH", "").replace("refs/heads/", "")
+        SOURCE_DIR = os.environ.get("BUILD_SOURCE_DIR", ".")
+
+        MAX_DIFF_CHARS = 50_000
+        MAX_WAIT_SECONDS = 600
+        POLL_INTERVAL = 15
+
+        # ---------------------------------------------------------------------------
+        # Helpers
+        # ---------------------------------------------------------------------------
+        def http_request(url, method="GET", data=None, headers=None):
+            """Make an HTTP request and return (status_code, parsed_json_or_text)."""
+            headers = headers or {}
+            body = json.dumps(data).encode() if data else None
+            if body:
+                headers.setdefault("Content-Type", "application/json")
+            req = urllib.request.Request(url, data=body, headers=headers, method=method)
+            try:
+                with urllib.request.urlopen(req) as resp:
+                    text = resp.read().decode()
+                    try:
+                        return resp.status, json.loads(text)
+                    except json.JSONDecodeError:
+                        return resp.status, text
+            except urllib.error.HTTPError as e:
+                text = e.read().decode()
+                try:
+                    return e.code, json.loads(text)
+                except json.JSONDecodeError:
+                    return e.code, text
+
+        def ado_api(path, method="GET", data=None):
+            """Call Azure DevOps REST API."""
+            sep = "&" if "?" in path else "?"
+            url = f"{ADO_ORG_URL}/{ADO_PROJECT}/_apis/{path}{sep}api-version=7.1"
+            return http_request(url, method=method, data=data,
+                                headers={"Authorization": f"Bearer {SYSTEM_TOKEN}"})
+
+        def devin_api(path, method="GET", data=None):
+            """Call Devin REST API."""
+            url = f"https://api.devin.ai{path}"
+            return http_request(url, method=method, data=data,
+                                headers={"Authorization": f"Bearer {DEVIN_API_KEY}"})
+
+        def post_pr_comment(content):
+            """Post a comment thread on the Azure DevOps PR."""
+            thread = {
+                "comments": [{"parentCommentId": 0, "content": content, "commentType": 1}],
+                "status": 1
+            }
+            return ado_api(
+                f"git/repositories/{REPO_NAME}/pullRequests/{PR_ID}/threads",
+                method="POST", data=thread)
+
+        # ---------------------------------------------------------------------------
+        # 1. Collect PR metadata and diff
+        # ---------------------------------------------------------------------------
+        print("=" * 60)
+        print("Devin PR Review Pipeline")
+        print("=" * 60)
+        print(f"PR #{PR_ID}  |  {SOURCE_BRANCH} -> {TARGET_BRANCH}  |  {REPO_NAME}")
+
+        code, pr_info = ado_api(f"git/repositories/{REPO_NAME}/pullRequests/{PR_ID}")
+        pr_title = pr_info.get("title", "") if isinstance(pr_info, dict) else ""
+        pr_description = pr_info.get("description", "") if isinstance(pr_info, dict) else ""
+        print(f"Title: {pr_title}")
+
+        # Generate diff using git
+        print("\nGenerating diff ...")
+        try:
+            subprocess.run(
+                ["git", "fetch", "origin", SOURCE_BRANCH, TARGET_BRANCH],
+                cwd=SOURCE_DIR, capture_output=True, check=False)
+            result = subprocess.run(
+                ["git", "diff", f"origin/{TARGET_BRANCH}...origin/{SOURCE_BRANCH}"],
+                cwd=SOURCE_DIR, capture_output=True, text=True, check=False)
+            diff = result.stdout or "(empty diff)"
+        except Exception as exc:
+            diff = f"(could not generate diff: {exc})"
+
+        original_len = len(diff)
+        if len(diff) > MAX_DIFF_CHARS:
+            diff = diff[:MAX_DIFF_CHARS] + f"\n\n... [TRUNCATED from {original_len} chars] ..."
+            print(f"  Diff truncated: {original_len} -> {MAX_DIFF_CHARS} chars")
+        print(f"  Diff length: {len(diff)} chars")
+
+        # ---------------------------------------------------------------------------
+        # 2. Build review prompt and session payload
+        # ---------------------------------------------------------------------------
+        prompt = (
+            "You are reviewing an Azure DevOps Pull Request. "
+            "Analyze the code changes and provide a thorough code review.\n\n"
+            f"**PR Title:** {pr_title}\n"
+            f"**PR Description:** {pr_description or '(none)'}\n"
+            f"**Source Branch:** {SOURCE_BRANCH}\n"
+            f"**Target Branch:** {TARGET_BRANCH}\n\n"
+            "**Code Diff:**\n```\n"
+            f"{diff}\n"
+            "```\n\n"
+            "Please review the code changes above and provide:\n"
+            "1. A brief summary of what the PR does\n"
+            "2. Any bugs, security issues, or logic errors found\n"
+            "3. Code quality suggestions (naming, structure, patterns)\n"
+            "4. Performance concerns if any\n"
+            "5. An overall assessment (approve / request changes / comment)\n\n"
+            "Format your review as structured markdown. "
+            "Start with '## Devin Code Review' as the header.\n"
+            "Be concise but thorough. If the changes look good, say so clearly.\n"
+            "Do NOT attempt to open any pull requests or make code changes. "
+            "Only output the review text."
+        )
+
+        structured_schema = {
+            "type": "object",
+            "properties": {
+                "summary": {
+                    "type": "string",
+                    "description": "Brief summary of what the PR does"
+                },
+                "issues": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "severity": {
+                                "type": "string",
+                                "enum": ["critical", "major", "minor", "suggestion"]
+                            },
+                            "file": {"type": "string"},
+                            "description": {"type": "string"}
+                        },
+                        "required": ["severity", "description"]
+                    }
+                },
+                "overall_assessment": {
+                    "type": "string",
+                    "enum": ["approve", "request_changes", "comment"]
+                },
+                "review_markdown": {
+                    "type": "string",
+                    "description": "Full review formatted as markdown"
+                }
+            },
+            "required": ["summary", "review_markdown", "overall_assessment"]
+        }
+
+        session_body = {
+            "prompt": prompt,
+            "title": f"PR Review: {pr_title}",
+            "structured_output_schema": structured_schema,
+            "max_acu_limit": 5,
+        }
+
+        # ---------------------------------------------------------------------------
+        # 3. Create a Devin session (try v1 then v3)
+        # ---------------------------------------------------------------------------
+        print("\nCreating Devin review session ...")
+
+        session_id = None
+        session_url = ""
+        api_ver = None
+
+        # Try v1 API first (works with apk_user_* and apk_* keys)
+        code, body = devin_api("/v1/sessions", method="POST", data=session_body)
+        if code in (200, 201) and isinstance(body, dict) and body.get("session_id"):
+            session_id = body["session_id"]
+            session_url = body.get("url", "")
+            api_ver = "v1"
+            print(f"  [v1] Session created: {session_id}")
+        else:
+            print(f"  [v1] HTTP {code}: {body}")
+
+        # Try v3 API if v1 failed and we have an org_id (for cog_* keys)
+        if not session_id and DEVIN_ORG_ID:
+            code, body = devin_api(
+                f"/v3/organizations/{DEVIN_ORG_ID}/sessions",
+                method="POST", data=session_body)
+            if code in (200, 201) and isinstance(body, dict) and body.get("session_id"):
+                session_id = body["session_id"]
+                session_url = body.get("url", "")
+                api_ver = "v3"
+                print(f"  [v3] Session created: {session_id}")
+            else:
+                print(f"  [v3] HTTP {code}: {body}")
+
+        if not session_id:
+            err = (
+                "## Devin Code Review - Configuration Error\n\n"
+                "Could not create a Devin review session. "
+                "Please check the pipeline variables:\n\n"
+                "| Variable | Description |\n"
+                "|----------|-------------|\n"
+                "| `DEVIN_API_KEY` | Personal key (`apk_user_*`) from *Settings > API Keys*, "
+                "or service user key (`cog_*`) from *Settings > Service users* |\n"
+                "| `DEVIN_ORG_ID` | *(required for `cog_*` keys)* "
+                "Your org ID from *Settings > Organization details* |\n"
+            )
+            post_pr_comment(err)
+            print("##[error] Failed to create Devin session. See PR comment for details.")
+            sys.exit(1)
+
+        print(f"  Session URL: {session_url}")
+
+        # ---------------------------------------------------------------------------
+        # 4. Poll until the session finishes
+        # ---------------------------------------------------------------------------
+        print("\nWaiting for Devin to finish review ...")
+        elapsed = 0
+        status_resp = {}
+
+        while elapsed < MAX_WAIT_SECONDS:
+            time.sleep(POLL_INTERVAL)
+            elapsed += POLL_INTERVAL
+
+            if api_ver == "v1":
+                _, status_resp = devin_api(f"/v1/session/{session_id}")
+            else:
+                _, status_resp = devin_api(
+                    f"/v3/organizations/{DEVIN_ORG_ID}/sessions/{session_id}")
+
+            if not isinstance(status_resp, dict):
+                print(f"  [{elapsed}s] Unexpected response: {status_resp}")
+                continue
+
+            st = status_resp.get("status", "unknown")
+            sd = status_resp.get("status_detail", "")
+            print(f"  [{elapsed}s] {st}" + (f" ({sd})" if sd else ""))
+
+            if st in ("stopped", "exit", "error") or sd == "finished":
+                break
+
+        if elapsed >= MAX_WAIT_SECONDS:
+            print(f"  Timed out after {MAX_WAIT_SECONDS}s. Posting partial results.")
+
+        # ---------------------------------------------------------------------------
+        # 5. Extract review text
+        # ---------------------------------------------------------------------------
+        print("\nExtracting review ...")
+        review_md = ""
+
+        # Attempt 1: structured output
+        so = status_resp.get("structured_output") if isinstance(status_resp, dict) else None
+        if isinstance(so, dict):
+            if so.get("review_markdown"):
+                review_md = so["review_markdown"]
+            elif so.get("summary"):
+                parts = ["## Devin Code Review\n"]
+                parts.append(f"### Summary\n{so['summary']}\n")
+                assessment = so.get("overall_assessment", "comment")
+                parts.append(f"### Overall: **{assessment.upper()}**\n")
+                issues = so.get("issues", [])
+                if issues:
+                    parts.append("### Issues Found\n")
+                    for iss in issues:
+                        sev = iss.get("severity", "info").upper()
+                        fname = iss.get("file", "")
+                        desc = iss.get("description", "")
+                        loc = f" in `{fname}`" if fname else ""
+                        parts.append(f"- **[{sev}]**{loc}: {desc}")
+                else:
+                    parts.append("No issues found.\n")
+                review_md = "\n".join(parts)
+
+        # Attempt 2: last assistant message
+        if not review_md:
+            messages = []
+            if api_ver == "v1" and isinstance(status_resp, dict):
+                messages = status_resp.get("messages", [])
+            elif api_ver == "v3":
+                _, msg_data = devin_api(
+                    f"/v3/organizations/{DEVIN_ORG_ID}/sessions/{session_id}/messages")
+                if isinstance(msg_data, list):
+                    messages = msg_data
+                elif isinstance(msg_data, dict):
+                    messages = msg_data.get("messages", [])
+
+            for msg in reversed(messages):
+                role = msg.get("role", msg.get("type", ""))
+                content = msg.get("content", msg.get("message", ""))
+                if role in ("assistant", "devin") and content:
+                    review_md = content
+                    break
+
+        # Fallback
+        if not review_md:
+            review_md = (
+                "## Devin Code Review\n\n"
+                "_Review session completed. "
+                f"See the [Devin session]({session_url}) for the full review._"
+            )
+
+        # Append footer
+        review_md += (
+            "\n\n---\n"
+            f"_Reviewed by [Devin AI](https://devin.ai) "
+            f"| [View full session]({session_url})_"
+        )
+        print(f"  Review length: {len(review_md)} chars")
+
+        # ---------------------------------------------------------------------------
+        # 6. Post review as PR comment
+        # ---------------------------------------------------------------------------
+        print("\nPosting review on PR ...")
+        code, resp = post_pr_comment(review_md)
+
+        if code in (200, 201):
+            print(f"  Review posted on PR #{PR_ID}")
+        else:
+            print(f"##[warning] Failed to post comment (HTTP {code}): {resp}")
+            print("\n--- Review content ---")
+            print(review_md)
+
+        print("\n" + "=" * 60)
+        print("Devin PR Review Complete")
+        print("=" * 60)
