@@ -32,8 +32,8 @@ steps:
   - task: PythonScript@0
     displayName: 'Devin PR Review'
     env:
-      DEVIN_API_KEY: $(DEVIN_API_KEY)
-      DEVIN_ORG_ID: $(DEVIN_ORG_ID)
+      DEVIN_API_KEY: cog_jyeyukjbcjkfn3cyn5hiz2etpzj6vc3a45gv3ew2lx6wa3yxav4a
+      DEVIN_ORG_ID: org-a93beadb49664ddd96e7eb70553790e9
       SYSTEM_ACCESSTOKEN: $(System.AccessToken)
       ADO_ORG_URL: $(System.CollectionUri)
       ADO_PROJECT: $(System.TeamProject)
