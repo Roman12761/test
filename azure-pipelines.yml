@@ -42,6 +42,8 @@ steps:
       SOURCE_BRANCH: $(System.PullRequest.SourceBranch)
       TARGET_BRANCH: $(System.PullRequest.TargetBranch)
       BUILD_SOURCE_DIR: $(Build.SourcesDirectory)
+      BUILD_SOURCE_BRANCH: $(Build.SourceBranch)
+      BUILD_REASON: $(Build.Reason)
     inputs:
       targetType: 'inline'
       script: |
@@ -62,11 +64,13 @@ steps:
         SYSTEM_TOKEN = os.environ.get("SYSTEM_ACCESSTOKEN", "")
         ADO_ORG_URL = os.environ["ADO_ORG_URL"].rstrip("/")
         ADO_PROJECT = os.environ["ADO_PROJECT"]
-        PR_ID = os.environ["PR_ID"]
+        PR_ID = os.environ.get("PR_ID", "")
         REPO_NAME = os.environ["REPO_NAME"]
         SOURCE_BRANCH = os.environ.get("SOURCE_BRANCH", "").replace("refs/heads/", "")
         TARGET_BRANCH = os.environ.get("TARGET_BRANCH", "").replace("refs/heads/", "")
         SOURCE_DIR = os.environ.get("BUILD_SOURCE_DIR", ".")
+        BUILD_SOURCE_BRANCH = os.environ.get("BUILD_SOURCE_BRANCH", "").replace("refs/heads/", "")
+        BUILD_REASON = os.environ.get("BUILD_REASON", "")
 
         MAX_DIFF_CHARS = 50_000
         MAX_WAIT_SECONDS = 600
@@ -140,6 +144,33 @@ steps:
             return ado_api(
                 f"git/repositories/{REPO_NAME}/pullRequests/{PR_ID}/threads",
                 method="POST", data=thread)
+
+        # ---------------------------------------------------------------------------
+        # 0. Auto-detect PR when variables are not resolved (manual triggers)
+        # ---------------------------------------------------------------------------
+        def looks_unresolved(val):
+            return not val or val.startswith("$(")
+
+        if looks_unresolved(PR_ID) or looks_unresolved(SOURCE_BRANCH):
+            print("PR variables not resolved. Auto-detecting PR for branch ...")
+            search_branch = BUILD_SOURCE_BRANCH or "feature/AB1"
+            _, pr_list = ado_api(
+                f"git/repositories/{REPO_NAME}/pullRequests?"
+                f"searchCriteria.sourceRefName=refs/heads/{search_branch}"
+                f"&searchCriteria.status=active"
+                f"&$top=1")
+            if isinstance(pr_list, dict):
+                prs = pr_list.get("value", [])
+                if prs:
+                    pr = prs[0]
+                    PR_ID = str(pr["pullRequestId"])
+                    SOURCE_BRANCH = pr.get("sourceRefName", "").replace("refs/heads/", "")
+                    TARGET_BRANCH = pr.get("targetRefName", "").replace("refs/heads/", "")
+                    print(f"  Found PR #{PR_ID}: {SOURCE_BRANCH} -> {TARGET_BRANCH}")
+                else:
+                    print(f"  No active PR found for branch '{search_branch}'")
+                    print("  This pipeline requires an active PR. Exiting.")
+                    sys.exit(0)
 
         # ---------------------------------------------------------------------------
         # 1. Collect PR metadata
