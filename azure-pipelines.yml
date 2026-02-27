@@ -29,7 +29,7 @@ steps:
   - checkout: self
     fetchDepth: 0
 
-  - task: PythonScript@0
+  - task: Bash@3
     displayName: 'Devin PR Review'
     env:
       DEVIN_API_KEY: $(DEVIN_API_KEY)
@@ -43,8 +43,9 @@ steps:
       TARGET_BRANCH: $(System.PullRequest.TargetBranch)
       BUILD_SOURCE_DIR: $(Build.SourcesDirectory)
     inputs:
-      scriptSource: 'inline'
+      targetType: 'inline'
       script: |
+        python3 << 'PYTHON_SCRIPT_EOF'
         import json
         import os
         import subprocess
@@ -595,3 +596,4 @@ steps:
         print("\n" + "=" * 60)
         print("Devin PR Review Complete")
         print("=" * 60)
+        PYTHON_SCRIPT_EOF
