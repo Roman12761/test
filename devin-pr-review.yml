@@ -1,6 +1,12 @@
 # Devin Automatic PR Review Pipeline
 # Triggers on pull requests to main, sends the diff to Devin for code review,
-# and posts the review as a PR comment thread.
+# and posts the review as PR comments (top-level summary + inline line comments).
+#
+# Features:
+#   - Fetches linked Azure Work Items and verifies PR matches requirements
+#   - Reads Review.md from the repo root for custom review guidelines
+#   - Posts a top-level summary comment on the PR
+#   - Posts inline comments on specific problematic lines of code
 #
 # Required pipeline variables (set in Azure DevOps > Pipelines > Edit > Variables):
 #   DEVIN_API_KEY (secret): Your Devin API key
@@ -90,9 +96,16 @@ steps:
                     return e.code, text
 
         def ado_api(path, method="GET", data=None):
-            """Call Azure DevOps REST API."""
+            """Call Azure DevOps REST API (project-scoped)."""
             sep = "&" if "?" in path else "?"
             url = f"{ADO_ORG_URL}/{ADO_PROJECT}/_apis/{path}{sep}api-version=7.1"
+            return http_request(url, method=method, data=data,
+                                headers={"Authorization": f"Bearer {SYSTEM_TOKEN}"})
+
+        def ado_org_api(path, method="GET", data=None):
+            """Call Azure DevOps REST API (org-scoped, for work items)."""
+            sep = "&" if "?" in path else "?"
+            url = f"{ADO_ORG_URL}/_apis/{path}{sep}api-version=7.1"
             return http_request(url, method=method, data=data,
                                 headers={"Authorization": f"Bearer {SYSTEM_TOKEN}"})
 
@@ -103,7 +116,7 @@ steps:
                                 headers={"Authorization": f"Bearer {DEVIN_API_KEY}"})
 
         def post_pr_comment(content):
-            """Post a comment thread on the Azure DevOps PR."""
+            """Post a top-level comment thread on the Azure DevOps PR."""
             thread = {
                 "comments": [{"parentCommentId": 0, "content": content, "commentType": 1}],
                 "status": 1
@@ -112,8 +125,23 @@ steps:
                 f"git/repositories/{REPO_NAME}/pullRequests/{PR_ID}/threads",
                 method="POST", data=thread)
 
+        def post_inline_comment(file_path, line, content):
+            """Post an inline comment on a specific file/line in the PR."""
+            thread = {
+                "comments": [{"parentCommentId": 0, "content": content, "commentType": 1}],
+                "status": 1,
+                "threadContext": {
+                    "filePath": file_path,
+                    "rightFileStart": {"line": line, "offset": 1},
+                    "rightFileEnd": {"line": line, "offset": 1}
+                }
+            }
+            return ado_api(
+                f"git/repositories/{REPO_NAME}/pullRequests/{PR_ID}/threads",
+                method="POST", data=thread)
+
         # ---------------------------------------------------------------------------
-        # 1. Collect PR metadata and diff
+        # 1. Collect PR metadata
         # ---------------------------------------------------------------------------
         print("=" * 60)
         print("Devin PR Review Pipeline")
@@ -125,7 +153,74 @@ steps:
         pr_description = pr_info.get("description", "") if isinstance(pr_info, dict) else ""
         print(f"Title: {pr_title}")
 
-        # Generate diff using git
+        # ---------------------------------------------------------------------------
+        # 2. Fetch linked Azure Work Items
+        # ---------------------------------------------------------------------------
+        print("\nFetching linked work items ...")
+        work_items_text = ""
+        try:
+            _, wi_refs = ado_api(
+                f"git/repositories/{REPO_NAME}/pullRequests/{PR_ID}/workitems")
+            wi_ids = []
+            if isinstance(wi_refs, dict):
+                for wi in wi_refs.get("value", []):
+                    wi_id = wi.get("id")
+                    if wi_id:
+                        wi_ids.append(str(wi_id))
+
+            if wi_ids:
+                ids_param = ",".join(wi_ids)
+                fields = (
+                    "System.Id,System.Title,System.State,"
+                    "System.WorkItemType,System.Description,"
+                    "Microsoft.VSTS.Common.AcceptanceCriteria"
+                )
+                _, wi_details = ado_org_api(
+                    f"wit/workitems?ids={ids_param}&fields={fields}")
+
+                if isinstance(wi_details, dict):
+                    items = []
+                    for wi in wi_details.get("value", []):
+                        f = wi.get("fields", {})
+                        item_text = (
+                            f"- **#{f.get('System.Id', '?')} "
+                            f"[{f.get('System.WorkItemType', '')}] "
+                            f"{f.get('System.Title', '')}** "
+                            f"(State: {f.get('System.State', '')})\n"
+                        )
+                        desc = f.get("System.Description", "")
+                        if desc:
+                            item_text += f"  Description: {desc}\n"
+                        ac = f.get("Microsoft.VSTS.Common.AcceptanceCriteria", "")
+                        if ac:
+                            item_text += f"  Acceptance Criteria: {ac}\n"
+                        items.append(item_text)
+                    work_items_text = "\n".join(items)
+                    print(f"  Found {len(items)} linked work item(s)")
+            else:
+                print("  No linked work items found")
+        except Exception as exc:
+            print(f"  Warning: Could not fetch work items: {exc}")
+
+        # ---------------------------------------------------------------------------
+        # 3. Read Review.md guidelines from the repository
+        # ---------------------------------------------------------------------------
+        print("\nReading Review.md ...")
+        review_guidelines = ""
+        review_md_path = os.path.join(SOURCE_DIR, "Review.md")
+        if os.path.isfile(review_md_path):
+            try:
+                with open(review_md_path, "r", encoding="utf-8") as f:
+                    review_guidelines = f.read().strip()
+                print(f"  Loaded Review.md ({len(review_guidelines)} chars)")
+            except Exception as exc:
+                print(f"  Warning: Could not read Review.md: {exc}")
+        else:
+            print("  Review.md not found in repo root (skipping)")
+
+        # ---------------------------------------------------------------------------
+        # 4. Generate diff
+        # ---------------------------------------------------------------------------
         print("\nGenerating diff ...")
         try:
             subprocess.run(
@@ -145,31 +240,68 @@ steps:
         print(f"  Diff length: {len(diff)} chars")
 
         # ---------------------------------------------------------------------------
-        # 2. Build review prompt and session payload
+        # 5. Build review prompt
         # ---------------------------------------------------------------------------
-        prompt = (
+        prompt_parts = [
             "You are reviewing an Azure DevOps Pull Request. "
-            "Analyze the code changes and provide a thorough code review.\n\n"
-            f"**PR Title:** {pr_title}\n"
-            f"**PR Description:** {pr_description or '(none)'}\n"
+            "Analyze the code changes and provide a thorough code review.\n"
+        ]
+
+        # Review guidelines from Review.md
+        if review_guidelines:
+            prompt_parts.append(
+                "## Review Guidelines (from Review.md)\n"
+                "Follow these guidelines when reviewing:\n\n"
+                f"{review_guidelines}\n"
+            )
+
+        # PR metadata
+        prompt_parts.append(
+            f"## PR Details\n"
+            f"**Title:** {pr_title}\n"
+            f"**Description:** {pr_description or '(none)'}\n"
             f"**Source Branch:** {SOURCE_BRANCH}\n"
-            f"**Target Branch:** {TARGET_BRANCH}\n\n"
-            "**Code Diff:**\n```\n"
-            f"{diff}\n"
-            "```\n\n"
-            "Please review the code changes above and provide:\n"
-            "1. A brief summary of what the PR does\n"
-            "2. Any bugs, security issues, or logic errors found\n"
-            "3. Code quality suggestions (naming, structure, patterns)\n"
-            "4. Performance concerns if any\n"
-            "5. An overall assessment (approve / request changes / comment)\n\n"
-            "Format your review as structured markdown. "
-            "Start with '## Devin Code Review' as the header.\n"
-            "Be concise but thorough. If the changes look good, say so clearly.\n"
-            "Do NOT attempt to open any pull requests or make code changes. "
-            "Only output the review text."
+            f"**Target Branch:** {TARGET_BRANCH}\n"
         )
 
+        # Linked work items
+        if work_items_text:
+            prompt_parts.append(
+                "## Linked Work Items\n"
+                "The following Azure DevOps work items are linked to this PR. "
+                "Verify that the code changes correctly implement what each "
+                "work item describes. Flag any gaps or missing requirements.\n\n"
+                f"{work_items_text}\n"
+            )
+
+        # Diff
+        prompt_parts.append(
+            f"## Code Diff\n```\n{diff}\n```\n"
+        )
+
+        # Instructions
+        prompt_parts.append(
+            "## Your Task\n"
+            "Review the code changes above and provide:\n"
+            "1. A brief summary of what the PR does\n"
+            "2. **Work item verification** - Does the PR fully implement what "
+            "the linked work items describe? Are there any gaps?\n"
+            "3. Any bugs, security issues, or logic errors found\n"
+            "4. Code quality suggestions (naming, structure, patterns)\n"
+            "5. Performance concerns if any\n"
+            "6. An overall assessment (approve / request_changes / comment)\n\n"
+            "**IMPORTANT: For each issue found in a specific file, you MUST "
+            "provide the exact file path (starting with /) and the line number "
+            "in the NEW version of the file where the issue occurs. "
+            "Use the diff hunk headers (@@ lines) to determine correct line "
+            "numbers in the new file.**\n\n"
+            "Do NOT attempt to open any pull requests or make code changes. "
+            "Only output the review."
+        )
+
+        prompt = "\n".join(prompt_parts)
+
+        # Structured output schema with line-level issues
         structured_schema = {
             "type": "object",
             "properties": {
@@ -177,19 +309,51 @@ steps:
                     "type": "string",
                     "description": "Brief summary of what the PR does"
                 },
-                "issues": {
+                "work_item_verification": {
+                    "type": "string",
+                    "description": (
+                        "Assessment of whether the PR correctly implements "
+                        "all linked work items. Note any gaps or missing requirements."
+                    )
+                },
+                "inline_comments": {
                     "type": "array",
+                    "description": (
+                        "Specific issues tied to exact file paths and line numbers. "
+                        "Each will be posted as an inline comment on the PR."
+                    ),
                     "items": {
                         "type": "object",
                         "properties": {
+                            "file_path": {
+                                "type": "string",
+                                "description": (
+                                    "Exact file path starting with / "
+                                    "(e.g. /src/main.py)"
+                                )
+                            },
+                            "line": {
+                                "type": "integer",
+                                "description": (
+                                    "Line number in the NEW version of the file"
+                                )
+                            },
                             "severity": {
                                 "type": "string",
-                                "enum": ["critical", "major", "minor", "suggestion"]
+                                "enum": [
+                                    "critical", "major", "minor", "suggestion"
+                                ]
                             },
-                            "file": {"type": "string"},
-                            "description": {"type": "string"}
+                            "comment": {
+                                "type": "string",
+                                "description": (
+                                    "The review comment for this specific line"
+                                )
+                            }
                         },
-                        "required": ["severity", "description"]
+                        "required": [
+                            "file_path", "line", "severity", "comment"
+                        ]
                     }
                 },
                 "overall_assessment": {
@@ -198,10 +362,17 @@ steps:
                 },
                 "review_markdown": {
                     "type": "string",
-                    "description": "Full review formatted as markdown"
+                    "description": (
+                        "Full top-level review formatted as markdown, "
+                        "including summary, work item verification, "
+                        "and general observations"
+                    )
                 }
             },
-            "required": ["summary", "review_markdown", "overall_assessment"]
+            "required": [
+                "summary", "review_markdown",
+                "overall_assessment", "inline_comments"
+            ]
         }
 
         session_body = {
@@ -212,7 +383,7 @@ steps:
         }
 
         # ---------------------------------------------------------------------------
-        # 3. Create a Devin session (try v1 then v3)
+        # 6. Create a Devin session (try v1 then v3)
         # ---------------------------------------------------------------------------
         print("\nCreating Devin review session ...")
 
@@ -250,19 +421,21 @@ steps:
                 "Please check the pipeline variables:\n\n"
                 "| Variable | Description |\n"
                 "|----------|-------------|\n"
-                "| `DEVIN_API_KEY` | Personal key (`apk_user_*`) from *Settings > API Keys*, "
-                "or service user key (`cog_*`) from *Settings > Service users* |\n"
+                "| `DEVIN_API_KEY` | Personal key (`apk_user_*`) from "
+                "*Settings > API Keys*, or service user key (`cog_*`) "
+                "from *Settings > Service users* |\n"
                 "| `DEVIN_ORG_ID` | *(required for `cog_*` keys)* "
                 "Your org ID from *Settings > Organization details* |\n"
             )
             post_pr_comment(err)
-            print("##[error] Failed to create Devin session. See PR comment for details.")
+            print("##[error] Failed to create Devin session. "
+                  "See PR comment for details.")
             sys.exit(1)
 
         print(f"  Session URL: {session_url}")
 
         # ---------------------------------------------------------------------------
-        # 4. Poll until the session finishes
+        # 7. Poll until the session finishes
         # ---------------------------------------------------------------------------
         print("\nWaiting for Devin to finish review ...")
         elapsed = 0
@@ -290,35 +463,52 @@ steps:
                 break
 
         if elapsed >= MAX_WAIT_SECONDS:
-            print(f"  Timed out after {MAX_WAIT_SECONDS}s. Posting partial results.")
+            print(f"  Timed out after {MAX_WAIT_SECONDS}s. "
+                  "Posting partial results.")
 
         # ---------------------------------------------------------------------------
-        # 5. Extract review text
+        # 8. Extract review from structured output or messages
         # ---------------------------------------------------------------------------
         print("\nExtracting review ...")
         review_md = ""
+        inline_comments = []
 
         # Attempt 1: structured output
-        so = status_resp.get("structured_output") if isinstance(status_resp, dict) else None
+        so = (status_resp.get("structured_output")
+              if isinstance(status_resp, dict) else None)
         if isinstance(so, dict):
+            # Extract inline comments
+            inline_comments = so.get("inline_comments", [])
+            if inline_comments:
+                print(f"  Found {len(inline_comments)} inline comment(s)")
+
+            # Extract top-level review
             if so.get("review_markdown"):
                 review_md = so["review_markdown"]
             elif so.get("summary"):
                 parts = ["## Devin Code Review\n"]
                 parts.append(f"### Summary\n{so['summary']}\n")
+
+                wi_ver = so.get("work_item_verification", "")
+                if wi_ver:
+                    parts.append(
+                        f"### Work Item Verification\n{wi_ver}\n")
+
                 assessment = so.get("overall_assessment", "comment")
-                parts.append(f"### Overall: **{assessment.upper()}**\n")
-                issues = so.get("issues", [])
-                if issues:
-                    parts.append("### Issues Found\n")
-                    for iss in issues:
-                        sev = iss.get("severity", "info").upper()
-                        fname = iss.get("file", "")
-                        desc = iss.get("description", "")
-                        loc = f" in `{fname}`" if fname else ""
-                        parts.append(f"- **[{sev}]**{loc}: {desc}")
-                else:
-                    parts.append("No issues found.\n")
+                parts.append(
+                    f"### Overall: **{assessment.upper()}**\n")
+
+                if inline_comments:
+                    parts.append(
+                        f"### Issues ({len(inline_comments)} inline "
+                        "comments posted)\n")
+                    for ic in inline_comments:
+                        sev = ic.get("severity", "info").upper()
+                        fp = ic.get("file_path", "")
+                        ln = ic.get("line", "?")
+                        cmt = ic.get("comment", "")
+                        parts.append(
+                            f"- **[{sev}]** `{fp}:{ln}` - {cmt}")
                 review_md = "\n".join(parts)
 
         # Attempt 2: last assistant message
@@ -328,7 +518,8 @@ steps:
                 messages = status_resp.get("messages", [])
             elif api_ver == "v3":
                 _, msg_data = devin_api(
-                    f"/v3/organizations/{DEVIN_ORG_ID}/sessions/{session_id}/messages")
+                    f"/v3/organizations/{DEVIN_ORG_ID}/sessions/"
+                    f"{session_id}/messages")
                 if isinstance(msg_data, list):
                     messages = msg_data
                 elif isinstance(msg_data, dict):
@@ -346,7 +537,8 @@ steps:
             review_md = (
                 "## Devin Code Review\n\n"
                 "_Review session completed. "
-                f"See the [Devin session]({session_url}) for the full review._"
+                f"See the [Devin session]({session_url}) "
+                "for the full review._"
             )
 
         # Append footer
@@ -355,20 +547,50 @@ steps:
             f"_Reviewed by [Devin AI](https://devin.ai) "
             f"| [View full session]({session_url})_"
         )
-        print(f"  Review length: {len(review_md)} chars")
+        print(f"  Top-level review: {len(review_md)} chars")
 
         # ---------------------------------------------------------------------------
-        # 6. Post review as PR comment
+        # 9. Post top-level summary comment
         # ---------------------------------------------------------------------------
-        print("\nPosting review on PR ...")
+        print("\nPosting top-level review on PR ...")
         code, resp = post_pr_comment(review_md)
 
         if code in (200, 201):
-            print(f"  Review posted on PR #{PR_ID}")
+            print(f"  Summary comment posted on PR #{PR_ID}")
         else:
-            print(f"##[warning] Failed to post comment (HTTP {code}): {resp}")
+            print(f"##[warning] Failed to post summary (HTTP {code}): "
+                  f"{resp}")
             print("\n--- Review content ---")
             print(review_md)
+
+        # ---------------------------------------------------------------------------
+        # 10. Post inline comments on specific lines
+        # ---------------------------------------------------------------------------
+        if inline_comments:
+            print(f"\nPosting {len(inline_comments)} inline comment(s) ...")
+            posted = 0
+            for ic in inline_comments:
+                fp = ic.get("file_path", "")
+                ln = ic.get("line")
+                sev = ic.get("severity", "info").upper()
+                cmt = ic.get("comment", "")
+
+                if not fp or not ln or not cmt:
+                    print(f"  Skipping incomplete inline comment: {ic}")
+                    continue
+
+                comment_body = f"**[{sev}]** {cmt}"
+                code, resp = post_inline_comment(fp, int(ln), comment_body)
+
+                if code in (200, 201):
+                    posted += 1
+                    print(f"  Posted: {fp}:{ln} [{sev}]")
+                else:
+                    print(f"  Failed ({code}): {fp}:{ln} - {resp}")
+
+            print(f"  {posted}/{len(inline_comments)} inline comments posted")
+        else:
+            print("\nNo inline comments to post.")
 
         print("\n" + "=" * 60)
         print("Devin PR Review Complete")
